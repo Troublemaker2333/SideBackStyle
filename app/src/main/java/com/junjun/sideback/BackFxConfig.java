@@ -14,14 +14,35 @@ import org.json.JSONObject;
 /**
  * 侧滑返回样式配置。
  *
- * <p>设置页写入 {@link Settings.Global}（模块持有 WRITE_SECURE_SETTINGS，一次 root 授权即可），
- * SystemUI 内的 hook 直接读同一个 key，全程无 IPC、不唤醒模块进程。</p>
+ * <p>通道有三层，因为 ColorOS 随时会让前一层失效：设置页写本应用私有 prefs → 导出 provider 供
+ * SystemUI 读取 → SystemUI 把读到的最新一份自己存到 {@link #SNAPSHOT_FILE}。
+ *
+ * <p>2026-12-12 在 PKU110 / ColorOS 17 上抓到的问题：应用进程不在时，SystemUI 的
+ * {@code query()} 会被 {@code OplusAppStartupManager} 直接拒绝——</p>
+ *
+ * <pre>
+ * prevent start com.junjun.sideback, cmp ...ConfigProvider by contentprovider
+ * com.android.systemui callingUid 10228, scenePriority = 0
+ * </pre>
+ *
+ * <p>所以「重启 / 强制结束 / 被冻结」之后样式会失效，进一次应用才好。快照就是为这件事存在的：
+ * provider 不可达时直接读它，跨进程通道不再可用也没关系。</p>
  */
 public final class BackFxConfig {
     private static final String TAG = "JunjunBackFx";
 
     public static final String PREFS = "backfx";
     public static final String SETTINGS_KEY = "junjun_backfx";
+
+    /**
+     * SystemUI 自己维护的快照。
+     *
+     * <p>文件名带 SystemUI 的包名：同一个方法在设置页进程里调用时，写到的是本应用自己的目录，
+     * 不会污染 SystemUI 那份，也不会因为两个进程读同一个文件而互相覆盖。
+     * 用 getFilesDir() 而不是 getCacheDir()：缓存目录会被系统清理，而这份文件存在的意义就是
+     * 「没有别的地方可读」的时候还有它。
+     */
+    private static final String SNAPSHOT_FILE = "backfx_ui_snapshot.json";
 
     /**
      * This app's package. The config lives in its private preferences, so that file is only readable from inside
@@ -452,7 +473,7 @@ public final class BackFxConfig {
      * truth. The global setting is only a legacy copy: it can hold an old value from a build that used
      * to write there, and reading it first made the screen look saved while SystemUI kept drawing the
      * previous style. So the app's provider is asked first, then the local preferences (which resolves
-     * inside the app's own process), and the global setting is the last resort.
+     * inside the app's own process), and the global setting is the last resort before the snapshot.
      */
     public static BackFxConfig fetch(Context ctx) {
         long now = SystemClock.elapsedRealtime();
@@ -460,10 +481,31 @@ public final class BackFxConfig {
         if (cached != null && now - cacheAt < 700L) {
             return cached;
         }
-        String json = queryProvider(ctx);
+        String json = null;
+        try {
+            json = queryProvider(ctx);
+        } catch (Throwable ignored) {
+        }
         if (json == null || json.isEmpty()) {
             json = readLocal(ctx);
         }
+        if (json != null && !json.isEmpty()) {
+            try {
+                cache = fromJson(json);
+                cacheAt = now;
+                // 只有这层（provider / 本地 prefs）拿到的是用户当前的真配置，才允许覆盖快照。
+                if (isAppProcess(ctx)) {
+                    writeSnapshot(ctx, json);
+                }
+                return cache;
+            } catch (Throwable ignored) {
+            }
+        }
+        // 跨进程通道不可达。ColorOS 的两个已确认原因：应用进程被杀/被冻结时，provider 冷启动会被
+        // OplusAppStartupManager 直接拒绝（`prevent start ... by contentprovider com.android.systemui`）；
+        // 任务刚开始时点屏也会拦住这次启动。此时**绝不能**退到 Settings.Global —— 那里面可能是
+        // 1.x 遗留的旧配置，读它等于用一份过期设置盖掉用户现在的选择。先读快照。
+        json = readSnapshot(ctx);
         if (json != null && !json.isEmpty()) {
             try {
                 cache = fromJson(json);
@@ -472,12 +514,9 @@ public final class BackFxConfig {
             } catch (Throwable ignored) {
             }
         }
-        // Nothing in either synced copy. Adopt whatever the platform still holds and store it, so the
-        // global can only ever seed the config once — never override a real saved value.
-        //
-        // This matters because the provider goes briefly unavailable whenever the app's process is
-        // killed. Falling back to Settings.Global in that window is what made the style flip to a
-        // stale one after a force-stop and back again once the app restarted.
+        // 快照也没有（刚升级到带快照的版本、或 SystemUI 数据被清）：Global 这时是唯一的线索，
+        // 但它只当**这一次**的种子。不写快照 —— 那份残留值曾经被当成真配置固化下来，
+        // 结果用户看到的是「没有样式」而不是「上次的样式」。
         json = readGlobal(ctx);
         if (json != null && !json.isEmpty()) {
             try {
@@ -491,6 +530,74 @@ public final class BackFxConfig {
         return cache;
     }
 
+    // ------------------------------------------------------------ snapshot
+
+    /** 快照文件，仅在 SystemUI 进程内使用；见 {@link #SNAPSHOT_FILE}。 */
+    private static java.io.File snapshotFile(Context ctx) {
+        return new java.io.File(ctx.getFilesDir(), SNAPSHOT_FILE);
+    }
+
+    /**
+     * 把一份可用的配置记下来，供下一次「provider 不可达」时使用。
+     *
+     * <p>只在拿到**真实**配置时调用（provider 或本地 prefs 成功之后）。写失败只记日志：
+     * 快照是兜底，不是主路径，它的失败不该影响当前这一帧的绘制。
+     */
+    public static void writeSnapshot(Context ctx, String json) {
+        if (json == null || json.isEmpty()) {
+            return;
+        }
+        try {
+            java.io.File target = snapshotFile(ctx);
+            java.io.File dir = target.getParentFile();
+            if (dir != null && !dir.exists()) {
+                dir.mkdirs();
+            }
+            // 先写临时文件再 rename：SystemUI 被杀在写一半的时候，留下的是旧的完整快照，不是半截 JSON。
+            java.io.File temp = new java.io.File(target.getPath() + ".tmp");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(temp)) {
+                out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+            if (!temp.renameTo(target)) {
+                // rename 失败时退回直接写，宁可冒半截文件的风险也不能没有快照。
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+                    out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Throwable t) {
+            Log.w("sideback_fx", "snapshot write failed", t);
+        }
+    }
+
+    private static String readSnapshot(Context ctx) {
+        java.io.File file = snapshotFile(ctx);
+        if (!file.isFile()) {
+            return null;
+        }
+        // 用 FileInputStream 而不是 java.nio.file.*：这条路径跑在 SystemUI 进程里，
+        // 而本项目其余所有文件读写用的都是 java.io。先把风险降到 0，再谈兜底。
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            byte[] bytes = new byte[(int) Math.min(file.length(), 1L << 20)];
+            int read = 0;
+            while (read < bytes.length) {
+                int n = in.read(bytes, read, bytes.length - read);
+                if (n <= 0) {
+                    break;
+                }
+                read += n;
+            }
+            if (read <= 0) {
+                return null;
+            }
+            String json = new String(bytes, 0, read, java.nio.charset.StandardCharsets.UTF_8);
+            return json.isEmpty() ? null : json;
+        } catch (Throwable t) {
+            Log.w("sideback_fx", "snapshot read failed", t);
+            return null;
+        }
+    }
+
     /** Store the config where the provider serves it from. */
     private static void writeLocal(Context ctx, String json) {
         try {
@@ -500,13 +607,21 @@ public final class BackFxConfig {
         }
     }
 
-    /** Ask the app for its stored settings; this is the only path that works across processes. */
+    /**
+     * Ask the app for its stored settings; this is the only path that works across processes.
+     *
+     * <p>Known to fail on ColorOS whenever the app's process is not running: the query asks AMS to
+     * cold-start the provider, and {@code OplusAppStartupManager} refuses the start for anything
+     * coming from SystemUI. That refusal is what {@link #readSnapshot(Context)} exists for, so a
+     * failure here is expected and must stay quiet — {@code fetch} simply moves on.
+     */
     private static String queryProvider(Context ctx) {
         try {
             android.database.Cursor cursor = ctx.getContentResolver().query(
                     android.net.Uri.parse("content://com.junjun.sideback.config/backfx"),
                     null, null, null, null);
             if (cursor == null) {
+                android.util.Log.i("sideback_fx", "provider not available, using snapshot");
                 return null;
             }
             try {
@@ -515,12 +630,13 @@ public final class BackFxConfig {
                     android.util.Log.i("sideback_fx", "provider returned: " + value);
                     return value;
                 }
-                android.util.Log.w("sideback_fx", "provider cursor empty");
+                android.util.Log.i("sideback_fx", "provider cursor empty, using snapshot");
             } finally {
                 cursor.close();
             }
         } catch (Throwable error) {
-            android.util.Log.w("sideback_fx", "provider query failed", error);
+            // 进到这里说明 ColorOS 拒绝了这次冷启动，属于预期内的情况，级别压到 i。
+            android.util.Log.i("sideback_fx", "provider query refused (" + error + "), using snapshot");
         }
         return null;
     }
@@ -542,6 +658,11 @@ public final class BackFxConfig {
 
     /** Whether this process is the toolbox, i.e. the package the {@code backfx_local} file belongs to. */
     private static boolean ownsPreferences(Context ctx) {
+        return isAppProcess(ctx);
+    }
+
+    /** 这个 Context 是不是本应用自己的进程（而不是被注入的 SystemUI）。 */
+    private static boolean isAppProcess(Context ctx) {
         try {
             return MODULE_PKG.equals(ctx.getPackageName());
         } catch (Throwable ignored) {

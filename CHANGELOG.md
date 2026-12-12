@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.1 — 2026-12-12
+
+修复「强制结束（或重启后没打开过）应用，侧滑样式失效，必须再进一次应用」。
+
+**根因**：样式配置只有一条跨进程通道——SystemUI 去查本应用的 `ContentProvider`。应用进程不在时，
+这次查询要冷启动进程，而 ColorOS 的 `OplusAppStartupManager` 会直接拒绝：
+
+```
+prevent start com.junjun.sideback, cmp ...ConfigProvider
+  by contentprovider com.android.systemui callingUid 10228, scenePriority = 0
+```
+
+进一次应用、进程活着就正常，所以用户看到的是「进一次就好」。
+
+**修复**
+
+- SystemUI 读到有效配置后，自己保存一份快照（`files/backfx_ui_snapshot.json`，先写临时文件再改名，
+  不会留下半截 JSON）。provider 不可达时直接读快照，**强制结束、重启、进程被冻结都不用再进应用**
+- provider 查询失败不再落到 `Settings.Global`：那里可能是 1.x 残留的旧配置，读它会让样式变成
+  「没有」或很久以前的样式
+- `onDraw` 不再每帧发起跨进程查询：改为本地缓存 + 失败后退避 10 秒。此前 SystemUI 会每 700ms
+  请求一次冷启动，每次都被拒绝
+- 手势路径保留一次强制刷新，设置页改完立刻生效的体验不变
+
+**已知限制**
+
+- 全新安装、还没进入过应用的第一次开机，快照还不存在；这时仍以 `Settings.Global` 里那份为种子
+  （旧版本可能留下过）
+
 ## 2.0 — 2026-11-21
 
 设置页整体重写为 Compose（COUI 2.0），渲染层同步到最新。
